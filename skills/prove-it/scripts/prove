@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# prove: evidence tooling for the prove-it skill.
+# Every command runs from the project root (git toplevel, else $CLAUDE_PROJECT_DIR, else cwd).
+# State lives in .prove/ at that root: checks.tsv (commit it), runs/, receipts/, state/ (ignore them).
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+prove <command>
+
+  detect [--force]        Write .prove/checks.tsv from what the repo uses (npm/pnpm/bun/yarn,
+                          cargo, go, python, make). Review and edit it afterwards.
+  check [opts] [name...]  Run the checks in .prove/checks.tsv (all, or the named ones).
+      --label L           Tag the run (use "baseline" before your first edit).
+      --timeout S         Per-check timeout in seconds (default 900, 0 = none).
+  stamp                   Validate .prove/receipt.md and bind it to the current tree.
+  status                  Show the tree fingerprint, last run, receipt stamp and gate state.
+  fingerprint             Print the content hash of the working tree (ignores .prove/).
+  template                Print the receipt template.
+  gate                    Claude Code Stop hook (reads hook JSON on stdin).
+  turn-start              Claude Code UserPromptSubmit hook (records the tree at turn start).
+
+Env: PROVE_GATE=off disables the gate. PROVE_MAX_BLOCKS (default 2) caps blocks per turn.
+EOF
+}
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+find_root() {
+  local top
+  if top="$(git rev-parse --show-toplevel 2>/dev/null)"; then echo "$top"
+  elif [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then echo "$CLAUDE_PROJECT_DIR"
+  else pwd; fi
+}
+ROOT="${PROVE_ROOT:-$(find_root)}"
+P="$ROOT/.prove"
+cd "$ROOT" || { echo "prove: cannot cd to $ROOT" >&2; exit 1; }
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+is_git() { git rev-parse --git-dir >/dev/null 2>&1; }
+
+# Content hash of the working tree, independent of commits: staging + committing the same
+# content keeps the same fingerprint, any edit (tracked or untracked, not ignored) changes it.
+fingerprint() {
+  if is_git; then
+    local idx real
+    idx="$(mktemp "${TMPDIR:-/tmp}/prove-index.XXXXXX")" || return 1
+    real="$(git rev-parse --git-path index)"
+    if [ -f "$real" ]; then cp "$real" "$idx"; else rm -f "$idx"; fi
+    GIT_INDEX_FILE="$idx" git add -A -- . ':(exclude).prove' >/dev/null 2>&1
+    GIT_INDEX_FILE="$idx" git write-tree 2>/dev/null
+    rm -f "$idx"
+  else
+    find . \( -name .git -o -name .prove -o -name node_modules -o -name target -o -name .venv \
+      -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .next \) -prune \
+      -o -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 cksum 2>/dev/null | cksum | awk '{print "fs-" $1 "-" $2}'
+  fi
+}
+
+# ---------------------------------------------------------------- detect
+pkg_scripts() { # prints the script names in package.json, one per line, skipping npm's placeholder test
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.scripts // {} | to_entries[] | select((.value|test("no test specified"))|not) | .key' package.json 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import json,sys
+s=json.load(open("package.json")).get("scripts") or {}
+print("\n".join(k for k,v in s.items() if "no test specified" not in str(v)))' 2>/dev/null
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'const s=require("./package.json").scripts||{};for(const[k,v]of Object.entries(s))if(!String(v).includes("no test specified"))console.log(k)'
+  fi
+}
+
+detect() {
+  local force="${1:-}" out="$P/checks.tsv" lines=() s pm run x
+  if [ -f "$out" ] && [ "$force" != "--force" ]; then
+    echo "prove: $out exists (use detect --force to regenerate)"; cat "$out"; return 0
+  fi
+  if [ -f package.json ]; then
+    pm=npm; [ -f yarn.lock ] && pm=yarn; [ -f pnpm-lock.yaml ] && pm=pnpm
+    { [ -f bun.lockb ] || [ -f bun.lock ]; } && pm=bun
+    run="$pm run"; x="npx"; case $pm in yarn) x="yarn";; pnpm) x="pnpm exec";; bun) x="bunx";; esac
+    local scripts; scripts="$(pkg_scripts)"
+    local have_tc=""
+    for s in typecheck type-check check-types tsc; do
+      if grep -qx "$s" <<<"$scripts"; then lines+=("typecheck	$run $s"); have_tc=1; break; fi
+    done
+    [ -z "$have_tc" ] && [ -f tsconfig.json ] && lines+=("typecheck	$x tsc --noEmit")
+    for s in lint test build; do grep -qx "$s" <<<"$scripts" && lines+=("$s	$run $s"); done
+  fi
+  if [ -f Cargo.toml ]; then
+    lines+=("cargo-check	cargo check --all-targets" "clippy	cargo clippy --all-targets -- -D warnings" "cargo-test	cargo test")
+  fi
+  if [ -f go.mod ]; then
+    lines+=("go-build	go build ./..." "go-vet	go vet ./..." "go-test	go test ./...")
+  fi
+  if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f setup.cfg ] || [ -f requirements.txt ]; then
+    local py=""; [ -f uv.lock ] && py="uv run "; [ -f poetry.lock ] && py="poetry run "
+    local cfg; cfg="$(cat pyproject.toml setup.cfg 2>/dev/null)"
+    { grep -q '\[tool\.ruff' <<<"$cfg" || [ -f ruff.toml ] || [ -f .ruff.toml ]; } && lines+=("ruff	${py}ruff check .")
+    { grep -q '\[tool\.mypy\]\|\[mypy\]' <<<"$cfg" || [ -f mypy.ini ]; } && lines+=("mypy	${py}mypy .")
+    { grep -q '\[tool\.pyright\]' <<<"$cfg" || [ -f pyrightconfig.json ]; } && lines+=("pyright	${py}pyright")
+    { grep -q '\[tool\.pytest\|\[pytest\]' <<<"$cfg" || [ -f pytest.ini ] || [ -d tests ] || [ -d test ]; } && lines+=("pytest	${py}pytest -q")
+  fi
+  if [ ${#lines[@]} -eq 0 ]; then
+    local mk=""; [ -f Makefile ] && mk=make; [ -f justfile ] && mk=just
+    if [ -n "$mk" ]; then
+      for s in check lint test build; do
+        grep -qE "^$s:" Makefile justfile 2>/dev/null && lines+=("$s	$mk $s")
+      done
+    fi
+  fi
+  mkdir -p "$P"
+  {
+    echo "# prove-it checks: name<TAB>command, run from the repo root by \`prove check\`."
+    echo "# Generated by \`prove detect\` on $(now). Edit freely: add the checks a reviewer would run,"
+    echo "# remove ones that do not apply. Commit this file so every agent runs the same gate."
+    for s in ${lines[@]+"${lines[@]}"}; do printf '%s\n' "$s"; done
+  } >"$out"
+  if [ ${#lines[@]} -eq 0 ]; then
+    echo "prove: found no checks to run. Add lines to $out by hand (name<TAB>command)." >&2
+  else
+    echo "prove: wrote $out"; grep -v '^#' "$out"
+  fi
+}
+
+# ---------------------------------------------------------------- check
+read_checks() { # prints name<TAB>cmd for selected checks
+  local f="$P/checks.tsv"
+  [ -f "$f" ] || { echo "prove: no $f. Run \`prove detect\` first." >&2; return 2; }
+  local name cmd want
+  while IFS=$'\t' read -r name cmd || [ -n "$name" ]; do
+    case "$name" in ''|'#'*) continue;; esac
+    [ -n "$cmd" ] || { echo "prove: check '$name' has no command (use a TAB between name and command)" >&2; continue; }
+    if [ $# -eq 0 ]; then printf '%s\t%s\n' "$name" "$cmd"; continue; fi
+    for want in "$@"; do [ "$want" = "$name" ] && printf '%s\t%s\n' "$name" "$cmd"; done
+  done <"$f"
+}
+
+check() {
+  local label="run" tmo=900 names=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --label) label="${2:?--label needs a value}"; shift 2;;
+      --timeout) tmo="${2:?--timeout needs a value}"; shift 2;;
+      *) names+=("$1"); shift;;
+    esac
+  done
+  local list; list="$(read_checks ${names[@]+"${names[@]}"})" || return $?
+  [ -n "$list" ] || { echo "prove: no matching checks" >&2; return 2; }
+  local tbin=""; if [ "$tmo" != 0 ]; then command -v timeout >/dev/null && tbin=timeout; command -v gtimeout >/dev/null && tbin=gtimeout; fi
+  local id dir; id="$(date -u +%Y%m%dT%H%M%SZ)-$label"; dir="$P/runs/$id"
+  mkdir -p "$dir" "$P/state"
+  printf 'name\texit\tseconds\tlog\n' >"$dir/summary.tsv"
+  local name cmd rc t0 t1 fails=() log
+  while IFS=$'\t' read -r name cmd; do
+    log="$dir/$name.log"
+    printf '$ %s\n\n' "$cmd" >"$log"
+    printf '%-14s ... ' "$name"
+    t0=$(date +%s)
+    if [ -n "$tbin" ]; then "$tbin" "$tmo" bash -c "$cmd" >>"$log" 2>&1 </dev/null; rc=$?
+    else bash -c "$cmd" >>"$log" 2>&1 </dev/null; rc=$?; fi
+    t1=$(date +%s)
+    [ "$rc" = 124 ] && [ -n "$tbin" ] && echo "[prove] timed out after ${tmo}s" >>"$log"
+    printf '\n[prove] exit %s after %ss\n' "$rc" "$((t1 - t0))" >>"$log"
+    printf '%s\t%s\t%s\t%s\n' "$name" "$rc" "$((t1 - t0))" ".prove/runs/$id/$name.log" >>"$dir/summary.tsv"
+    if [ "$rc" = 0 ]; then echo "pass ($((t1 - t0))s)"; else echo "FAIL exit $rc ($((t1 - t0))s)"; fails+=("$name"); fi
+  done <<<"$list"
+  {
+    echo "label	$label"; echo "finished	$(now)"; echo "fingerprint	$(fingerprint)"
+    echo "failed	${fails[*]+${fails[*]}}"
+  } >"$dir/meta.tsv"
+  echo ".prove/runs/$id" >"$P/state/last-run"
+  [ "$label" = baseline ] && echo ".prove/runs/$id" >"$P/state/baseline-run"
+  echo "evidence: .prove/runs/$id/summary.tsv"
+  for name in ${fails[@]+"${fails[@]}"}; do
+    echo; echo "---- $name (last 40 lines of .prove/runs/$id/$name.log)"; tail -n 40 "$dir/$name.log"
+  done
+  [ ${#fails[@]} -eq 0 ]
+}
+
+meta() { awk -F'\t' -v k="$2" '$1==k { sub(/^[^\t]*\t/, ""); print; exit }' "$ROOT/$1/meta.tsv" 2>/dev/null; }
+
+# ---------------------------------------------------------------- receipt
+template() { cat "$HERE/../references/receipt-template.md"; }
+
+stamp() {
+  local r="$P/receipt.md" errs=() verdict fp
+  [ -f "$r" ] || { echo "prove: no $r. Start from \`prove template > .prove/receipt.md\`." >&2; return 2; }
+  verdict="$(grep -iE '^\**verdict\**:' "$r" | head -n1 | sed -E 's/^[^:]*:[[:space:]]*//; s/[*`[:space:]]//g' | tr '[:lower:]' '[:upper:]')"
+  case "$verdict" in PROVEN|PARTIAL|UNVERIFIED|FAILED) ;; *) errs+=("needs a 'Verdict:' line with PROVEN, PARTIAL, UNVERIFIED or FAILED (got '${verdict}')");; esac
+  grep -qE '^## Claims' "$r" || errs+=("needs a '## Claims' section")
+  grep -qE '<(claim|evidence|what |for each|who reviewed|everything unproven|checks that|PASS /|PROVEN \|)|TODO|TBD' "$r" \
+    && errs+=("still has template placeholders (<claim>, <evidence...>, <PASS / FAIL...>, TODO, TBD)")
+  local p
+  while IFS= read -r p; do
+    [ -e "$ROOT/$p" ] || errs+=("evidence path does not exist: $p")
+  done < <(grep -oE '\.prove/(runs|evidence)/[A-Za-z0-9._/-]*[A-Za-z0-9_-]' "$r" | sort -u)
+  fp="$(fingerprint)"
+  if [ "$verdict" = PROVEN ]; then
+    awk '/^## Live proof/{f=1;next} /^## /{f=0} f && NF' "$r" | grep -q . || errs+=("PROVEN needs a non-empty '## Live proof' section: what you ran against the real artifact")
+    if [ -f "$P/checks.tsv" ] && read_checks >/dev/null 2>&1 && [ -n "$(read_checks 2>/dev/null)" ]; then
+      local last; last="$(cat "$P/state/last-run" 2>/dev/null)"
+      if [ -z "$last" ]; then errs+=("PROVEN needs a \`prove check\` run; none recorded")
+      else
+        local lfp failed base bfailed f
+        lfp="$(meta "$last" fingerprint)"; failed="$(meta "$last" failed)"
+        [ "$lfp" = "$fp" ] || errs+=("the tree changed since the last \`prove check\` ($last). Rerun it: PROVEN needs checks at the current tree")
+        if [ -n "$failed" ]; then
+          base="$(cat "$P/state/baseline-run" 2>/dev/null)"; bfailed=" $(meta "$base" failed) "
+          for f in $failed; do
+            case "$bfailed" in *" $f "*) echo "prove: note: '$f' fails, and it also failed at baseline ($base). Say so in the receipt.";;
+              *) errs+=("check '$f' failed in $last and did not fail at baseline. PROVEN is not available; use FAILED or PARTIAL");; esac
+          done
+        fi
+      fi
+    fi
+  fi
+  if [ ${#errs[@]} -gt 0 ]; then
+    echo "prove: receipt not stamped:" >&2; for p in "${errs[@]}"; do echo "  - $p" >&2; done; return 1
+  fi
+  local ts; ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$P/state" "$P/receipts"
+  cp "$r" "$P/receipts/$ts-$verdict.md"
+  printf '%s\t%s\t%s\n' "$fp" "$verdict" ".prove/receipts/$ts-$verdict.md" >"$P/state/stamp"
+  [ -f "$P/history.tsv" ] || printf 'ts\tverdict\tfingerprint\treceipt\n' >"$P/history.tsv"
+  printf '%s\t%s\t%s\t%s\n' "$(now)" "$verdict" "$fp" ".prove/receipts/$ts-$verdict.md" >>"$P/history.tsv"
+  echo "prove: stamped $verdict for tree $fp (.prove/receipts/$ts-$verdict.md)"
+}
+
+# ---------------------------------------------------------------- hooks
+turn_start() {
+  cat >/dev/null 2>&1 || true  # drain hook JSON
+  mkdir -p "$P/state" 2>/dev/null || exit 0
+  fingerprint >"$P/state/turn-start" 2>/dev/null || rm -f "$P/state/turn-start"
+  echo 0 >"$P/state/blocks"
+  exit 0  # print nothing: UserPromptSubmit stdout would be added to the model's context
+}
+
+gate() {
+  cat >/dev/null 2>&1 || true
+  case "${PROVE_GATE:-on}" in off|0|false|no) exit 0;; esac
+  local start cur stamped blocks max="${PROVE_MAX_BLOCKS:-2}"
+  start="$(cat "$P/state/turn-start" 2>/dev/null)"
+  [ -n "$start" ] || exit 0              # no baseline for this turn: fail open
+  cur="$(fingerprint 2>/dev/null)" || exit 0
+  [ -n "$cur" ] || exit 0
+  [ "$cur" = "$start" ] && exit 0        # nothing changed this turn
+  stamped="$(cut -f1 "$P/state/stamp" 2>/dev/null)"
+  [ "$stamped" = "$cur" ] && exit 0      # a receipt is stamped for exactly this tree
+  blocks="$(cat "$P/state/blocks" 2>/dev/null || echo 0)"
+  case "$blocks" in ''|*[!0-9]*) blocks=0;; esac
+  if [ "$blocks" -ge "$max" ]; then
+    printf '%s\tgate gave up after %s blocks; tree %s left unproven\n' "$(now)" "$blocks" "$cur" >>"$P/state/gate.log"
+    exit 0
+  fi
+  echo $((blocks + 1)) >"$P/state/blocks"
+  local why="Files changed this turn but no proof receipt is stamped for the current tree."
+  [ -n "$stamped" ] && why="Files changed after the last stamped receipt, so it no longer covers the tree."
+  printf '{"decision":"block","reason":"prove-it gate: %s Follow the prove-it skill (.claude/skills/prove-it/SKILL.md): run the checks, prove the change on the real artifact, write .prove/receipt.md, then run .claude/skills/prove-it/scripts/prove stamp. If you cannot verify something, stamp PARTIAL or UNVERIFIED and say exactly what is missing. The gate wants an honest receipt, not a green one."}\n' "$why"
+  exit 0
+}
+
+status() {
+  local cur start st last
+  cur="$(fingerprint)"; start="$(cat "$P/state/turn-start" 2>/dev/null)"
+  st="$(cat "$P/state/stamp" 2>/dev/null)"; last="$(cat "$P/state/last-run" 2>/dev/null)"
+  echo "root         $ROOT"
+  echo "tree         $cur"
+  echo "turn start   ${start:-none}"
+  echo "checks       $([ -f "$P/checks.tsv" ] && echo "$(read_checks 2>/dev/null | wc -l | tr -d ' ') in .prove/checks.tsv" || echo 'none (run prove detect)')"
+  if [ -n "$last" ]; then
+    echo "last run     $last ($( [ "$(meta "$last" fingerprint)" = "$cur" ] && echo current || echo stale)) failed=[$(meta "$last" failed)]"
+  else echo "last run     none"; fi
+  if [ -n "$st" ]; then
+    echo "stamp        $(cut -f2 <<<"$st") $( [ "$(cut -f1 <<<"$st")" = "$cur" ] && echo 'covers the current tree' || echo 'is STALE (tree changed since)') ($(cut -f3 <<<"$st"))"
+  else echo "stamp        none"; fi
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  detect) detect "$@";;
+  check) check "$@";;
+  stamp) stamp;;
+  status) status;;
+  fingerprint) fingerprint;;
+  template) template;;
+  gate) gate;;
+  turn-start) turn_start;;
+  help|-h|--help) usage;;
+  *) echo "prove: unknown command '$cmd'" >&2; usage >&2; exit 2;;
+esac
