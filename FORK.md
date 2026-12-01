@@ -28,6 +28,8 @@ codex plugin marketplace add Absterrg0/pstack
 codex plugin add pstack@absterrg0-pstack
 ```
 
+Update after pushing to this fork: `codex plugin marketplace upgrade absterrg0-pstack && codex plugin add pstack@absterrg0-pstack`. Running `add` again refreshes the cached copy even though the version stays 0.15.50.
+
 Other agents (OpenCode, Cursor, Pi): `npx skills add Absterrg0/pstack`.
 
 Most pstack skills run only when you call them: `/pstack:poteto-mode` in Claude Code, `$pstack:poteto-mode` in Codex. `prove-it` and `setup-pstack` also load on their own when a task matches.
