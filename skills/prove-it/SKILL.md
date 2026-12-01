@@ -58,7 +58,7 @@ The tool is `scripts/prove` next to this file. From the repo root it is usually 
 
 ## The gate
 
-If the repo was installed with the hook, Claude Code won't end a turn that changed files until a receipt is stamped for exactly the current tree. Editing anything after stamping makes the stamp stale. The gate wants honesty, not success: a stamped FAILED or UNVERIFIED receipt satisfies it. Stamping without doing the work is lying with extra steps. After `PROVE_MAX_BLOCKS` blocks (default 2) the gate lets the turn end and logs it in `.prove/state/gate.log`. If that happens, say so plainly in your reply.
+If the repo was installed with the hook, Claude Code (and Codex, once you trust its project hooks) won't end a turn that changed files until a receipt is stamped for exactly the current tree. Editing anything after stamping makes the stamp stale. The gate wants honesty, not success: a stamped FAILED or UNVERIFIED receipt satisfies it. Stamping without doing the work is lying with extra steps. After `PROVE_MAX_BLOCKS` blocks (default 2) the gate lets the turn end and logs it in `.prove/state/gate.log`. If that happens, say so plainly in your reply.
 
 ## Final reply
 

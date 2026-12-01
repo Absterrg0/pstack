@@ -1,0 +1,12 @@
+{
+  "name": "absterrg0-pstack",
+  "interface": { "displayName": "Absterrg0 pstack" },
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

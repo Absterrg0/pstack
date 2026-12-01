@@ -3,10 +3,11 @@
 #
 #   tools/install-prove-it.sh <project-dir> [--no-hook] [--no-memory] [--agents] [--uninstall]
 #
-#   --no-hook    don't wire the Claude Code Stop/UserPromptSubmit gate into .claude/settings.json
+#   --no-hook    don't wire the Stop/UserPromptSubmit gate (.claude/settings.json, .codex/hooks.json)
 #   --no-memory  don't add the prove-it block to CLAUDE.md / AGENTS.md
-#   --agents     also copy the skills to .agents/skills/ (Codex, OpenCode, ...). Automatic when the
-#                project already has .agents/ or AGENTS.md.
+#   --agents     also set up Codex and other agents: copy the skills to .agents/skills/, add the
+#                block to AGENTS.md, and wire the gate into .codex/hooks.json. Automatic when the
+#                project already has .agents/, .codex/ or AGENTS.md.
 #   --uninstall  remove everything this script adds (keeps .prove/checks.tsv and evidence)
 set -euo pipefail
 
@@ -24,7 +25,7 @@ done
 [ -n "$TARGET" ] || { sed -n '2,12p' "$0"; exit 2; }
 T="$(cd "$TARGET" && pwd)"
 [ "$T" != "$SRC" ] || { echo "refusing to install into the pack's own directory" >&2; exit 2; }
-{ [ -d "$T/.agents" ] || [ -f "$T/AGENTS.md" ]; } && AGENTS=1
+{ [ -d "$T/.agents" ] || [ -d "$T/.codex" ] || [ -f "$T/AGENTS.md" ]; } && AGENTS=1
 command -v python3 >/dev/null || { echo "install.sh needs python3 (to edit JSON settings safely)" >&2; exit 1; }
 
 say() { printf '  %s\n' "$*"; }
@@ -42,16 +43,15 @@ if n != t:
 PY
 }
 
-settings_hooks() { # $1 = add|remove
-  python3 -I - "$T/.claude/settings.json" "$1" <<'PY'
+settings_hooks() { # $1 = add|remove, $2 = settings file, $3 = command prefix for the prove CLI
+  python3 -I - "$2" "$1" "$3" <<'PY'
 import json, os, sys
-path, mode = sys.argv[1], sys.argv[2]
+path, mode, cmd = sys.argv[1], sys.argv[2], sys.argv[3]
 cfg = {}
 if os.path.exists(path):
     with open(path) as f:
         cfg = json.load(f)
 hooks = cfg.setdefault("hooks", {})
-cmd = '"$CLAUDE_PROJECT_DIR"/.claude/skills/prove-it/scripts/prove '
 for event, sub in (("UserPromptSubmit", "turn-start"), ("Stop", "gate")):
     groups = [g for g in hooks.get(event, [])
               if not any("prove-it/scripts/prove" in h.get("command", "") for h in g.get("hooks", []))]
@@ -69,11 +69,14 @@ PY
 }
 
 GI_LINES=('.prove/*' '!.prove/checks.tsv')
+CLAUDE_CMD='"$CLAUDE_PROJECT_DIR"/.claude/skills/prove-it/scripts/prove '
+CODEX_CMD='"$(git rev-parse --show-toplevel 2>/dev/null || pwd)"/.claude/skills/prove-it/scripts/prove '
 
 if [ "$UNINSTALL" = 1 ]; then
   echo "Removing prove-it from $T"
   for s in "${SKILLS[@]}"; do rm -rf "$T/.claude/skills/$s" "$T/.agents/skills/$s"; done; say "skills removed"
-  [ -f "$T/.claude/settings.json" ] && { settings_hooks remove; say "hooks removed"; }
+  [ -f "$T/.claude/settings.json" ] && { settings_hooks remove "$T/.claude/settings.json" ""; say "Claude Code hooks removed"; }
+  [ -f "$T/.codex/hooks.json" ] && { settings_hooks remove "$T/.codex/hooks.json" ""; rmdir "$T/.codex" 2>/dev/null || true; say "Codex hooks removed"; }
   for f in CLAUDE.md AGENTS.md; do strip_block "$T/$f"; done; say "memory blocks removed"
   if [ -f "$T/.gitignore" ]; then
     python3 -I - "$T/.gitignore" "${GI_LINES[@]}" <<'PY'
@@ -97,7 +100,12 @@ for d in "${dests[@]}"; do
   say "skills -> ${d#"$T"/}/"
 done
 
-if [ "$HOOK" = 1 ]; then settings_hooks add; say "gate hooks -> .claude/settings.json (Stop + UserPromptSubmit)"; fi
+if [ "$HOOK" = 1 ]; then
+  settings_hooks add "$T/.claude/settings.json" "$CLAUDE_CMD"; say "gate hooks -> .claude/settings.json (Stop + UserPromptSubmit)"
+  if [ "$AGENTS" = 1 ]; then
+    settings_hooks add "$T/.codex/hooks.json" "$CODEX_CMD"; say "gate hooks -> .codex/hooks.json (Codex: trust them once with /hooks)"
+  fi
+fi
 
 if [ "$MEMORY" = 1 ]; then
   block="$START
@@ -125,5 +133,8 @@ if [ ! -f "$T/.prove/checks.tsv" ]; then
 fi
 echo
 echo "Done. Review .prove/checks.tsv, then commit .claude/skills, .claude/settings.json, CLAUDE.md, .gitignore and .prove/checks.tsv."
-[ "$HOOK" = 1 ] && echo "The gate takes effect in new Claude Code sessions (or after /hooks reloads settings)."
+if [ "$HOOK" = 1 ]; then
+  echo "The gate takes effect in new Claude Code sessions (or after /hooks reloads settings)."
+  [ "$AGENTS" = 1 ] && echo "Codex runs project hooks only in a trusted project, after you approve them once with /hooks."
+fi
 exit 0

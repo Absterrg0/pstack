@@ -1,0 +1,16 @@
+{
+  "name": "pstack",
+  "version": "0.15.50",
+  "description": "pstack (Lauren Tan's skill stack) plus prove-it verification. Personal fork of backnotprop/pstack.",
+  "author": { "name": "Lauren Tan" },
+  "homepage": "https://github.com/Absterrg0/pstack",
+  "repository": "https://github.com/Absterrg0/pstack",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "pstack",
+    "shortDescription": "pstack skills and principles, plus prove-it verification",
+    "developerName": "Absterrg0",
+    "category": "Developer Tools"
+  }
+}
