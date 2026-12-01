@@ -1,0 +1,16 @@
+{
+  "name": "absterrg0-pstack",
+  "owner": {
+    "name": "Absterrg0"
+  },
+  "metadata": {
+    "description": "Personal fork of pstack (Lauren Tan's agent skill stack) with the prove-it verification pack."
+  },
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": "./",
+      "description": "pstack skills, principles, and agents, plus the prove-it verification pack."
+    }
+  ]
+}
