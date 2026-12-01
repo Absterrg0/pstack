@@ -5,9 +5,10 @@ This is a personal fork of [backnotprop/pstack](https://github.com/backnotprop/p
 | Path | What it adds |
 |---|---|
 | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Installs the whole stack into Claude Code as one plugin. Skills are namespaced `pstack:<name>`, so they never clash with other skills of the same name (`tdd`, `teach`). |
+| `.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json` | The same plugin for Codex, also namespaced `pstack:<name>`. |
 | `skills/prove-it/` | A verification skill and its `prove` CLI. Claims are written first, then a baseline, the real artifact driven, an independent refuter, and a proof receipt bound to a content hash of the tree. |
 | `agents/poteto-agent.md` (one line) | `model: opus` instead of Cursor's `claude-opus-5-5-xhigh-fast`. Claude Code can't resolve the Cursor name and falls back to an older Opus. This is the only edited upstream line. Re-apply it if an upstream merge conflicts there. |
-| `tools/install-prove-it.sh` | Installs prove-it into one project together with a Claude Code Stop hook. The hook won't let a turn end after files changed until a receipt is stamped for the current tree. |
+| `tools/install-prove-it.sh` | Installs prove-it into one project together with a Stop hook for Claude Code, and for Codex with `--agents`. The hook won't let a turn end after files changed until a receipt is stamped for the current tree. |
 
 ## Install
 
@@ -20,9 +21,18 @@ claude plugin install pstack@absterrg0-pstack
 
 Update after pushing to this fork: `claude plugin marketplace update absterrg0-pstack && claude plugin update pstack@absterrg0-pstack`.
 
-Other agents (Codex, OpenCode, Cursor, Pi): `npx skills add Absterrg0/pstack`.
+Codex, the whole stack:
 
-prove-it with its gate, per project: `tools/install-prove-it.sh /path/to/project` (`--agents` adds AGENTS.md and `.agents/skills`, `--uninstall` removes it).
+```bash
+codex plugin marketplace add Absterrg0/pstack
+codex plugin add pstack@absterrg0-pstack
+```
+
+Other agents (OpenCode, Cursor, Pi): `npx skills add Absterrg0/pstack`.
+
+Most pstack skills run only when you call them: `/pstack:poteto-mode` in Claude Code, `$pstack:poteto-mode` in Codex. `prove-it` and `setup-pstack` also load on their own when a task matches.
+
+prove-it with its gate, per project: `tools/install-prove-it.sh /path/to/project`. `--agents` adds AGENTS.md, `.agents/skills` and `.codex/hooks.json`, and `--uninstall` removes it all. Codex runs project hooks only in a trusted project, after you approve them once with `/hooks`.
 
 ## unslop in every session
 
@@ -32,7 +42,7 @@ prove-it with its gate, per project: `tools/install-prove-it.sh /path/to/project
 @~/Programming/pstack/skills/unslop/SKILL.md
 ```
 
-The import reads this checkout, so `git pull` here updates it. Codex gets the same rule through a line in `~/.codex/AGENTS.md` that points at `~/.agents/skills/unslop`, which is a symlink to this checkout's `skills/unslop`.
+The import reads this checkout, so `git pull` here updates it. `~/.codex/AGENTS.md` is a symlink to `~/.claude/CLAUDE.md`, so Codex reads the same block. Codex has no imports, so the block tells it to read the file at the start of each session, and it does. `~/.agents/skills/unslop` is a symlink to this checkout's `skills/unslop`.
 
 ## Sync with upstream
 
