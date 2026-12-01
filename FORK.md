@@ -1,11 +1,12 @@
 # Fork notes
 
-This is a personal fork of [backnotprop/pstack](https://github.com/backnotprop/pstack), which mirrors [cursor/plugins/pstack](https://github.com/cursor/plugins/tree/main/pstack). Upstream files are kept unchanged so syncing stays a clean merge. Everything this fork adds is in new files:
+This is a personal fork of [backnotprop/pstack](https://github.com/backnotprop/pstack), which mirrors [cursor/plugins/pstack](https://github.com/cursor/plugins/tree/main/pstack). Upstream files are kept unchanged so syncing stays a clean merge, except for one line in `agents/poteto-agent.md`. Everything else this fork adds is in new files:
 
 | Path | What it adds |
 |---|---|
 | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Installs the whole stack into Claude Code as one plugin. Skills are namespaced `pstack:<name>`, so they never clash with other skills of the same name (`tdd`, `teach`). |
 | `skills/prove-it/` | A verification skill and its `prove` CLI. Claims are written first, then a baseline, the real artifact driven, an independent refuter, and a proof receipt bound to a content hash of the tree. |
+| `agents/poteto-agent.md` (one line) | `model: opus` instead of Cursor's `claude-opus-5-5-xhigh-fast`. Claude Code can't resolve the Cursor name and falls back to an older Opus. This is the only edited upstream line. Re-apply it if an upstream merge conflicts there. |
 | `tools/install-prove-it.sh` | Installs prove-it into one project together with a Claude Code Stop hook. The hook won't let a turn end after files changed until a receipt is stamped for the current tree. |
 
 ## Install
