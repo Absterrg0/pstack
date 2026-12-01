@@ -40,4 +40,4 @@ The import reads this checkout, so `git pull` here updates it. Codex gets the sa
 git fetch upstream && git merge upstream/main && git push
 ```
 
-Bump `version` in `.claude-plugin/plugin.json` to match upstream's `plugin.json` when it changes, so `claude plugin update` picks up the new version.
+`.claude-plugin/plugin.json` has no `version` on purpose. Claude Code then versions the plugin by git commit, so every push reaches `claude plugin update`. A fixed version would make updates skip until someone bumps it.
